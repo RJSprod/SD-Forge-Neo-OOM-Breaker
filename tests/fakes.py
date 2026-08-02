@@ -99,6 +99,29 @@ class _State:
     synchronize_calls = 0
     empty_cache_direct_calls = 0
 
+    # -- deep flush (spec section 17) -------------------------------------
+    #: Ordered record of every backend call, so a test can assert on the
+    #: *sequence* rather than on outcomes (spec AT-14 / AT-15).
+    call_log: list = []
+
+    torch_reserved = 0
+    pinned_total = 0
+    pinned_entries = 0
+    pinned_max = 0
+    device_type = "cuda"
+
+    empty_cache_error: Optional[Exception] = None
+    synchronize_error: Optional[Exception] = None
+    memory_reserved_error: Optional[Exception] = None
+    memory_stats: Optional[dict] = None
+
+    #: Populated with FakeLoadedModel instances by the forensics tests.
+    current_loaded_models: list = []
+
+    #: Applied to driver_free / torch_reserved when soft_empty_cache() runs, so
+    #: a test can model memory actually coming back.
+    release_frees_bytes = 0
+
     @classmethod
     def reset(cls):
         cls.driver_free = 8000 * MB
@@ -113,8 +136,91 @@ class _State:
         cls.synchronize_calls = 0
         cls.empty_cache_direct_calls = 0
 
+        cls.call_log = []
+        cls.torch_reserved = 0
+        cls.pinned_total = 0
+        cls.pinned_entries = 0
+        cls.pinned_max = 0
+        cls.device_type = "cuda"
+        cls.empty_cache_error = None
+        cls.synchronize_error = None
+        cls.memory_reserved_error = None
+        cls.memory_stats = None
+        cls.current_loaded_models = []
+        cls.release_frees_bytes = 0
+
+        _sync_memory_management()
+
 
 state = _State
+
+
+def _sync_memory_management():
+    """Push the module-level backend constants the forensics code reads."""
+    module = sys.modules.get("backend.memory_management")
+    if module is None:
+        return
+
+    module.current_loaded_models = _State.current_loaded_models
+    module.TOTAL_PINNED_MEMORY = _State.pinned_total
+    module.PINNED_MEMORY = [None] * _State.pinned_entries
+    module.MAX_PINNED_MEMORY = _State.pinned_max
+
+
+def set_loaded_models(models):
+    """Install the fake ``current_loaded_models`` list."""
+    _State.current_loaded_models = list(models)
+    _sync_memory_management()
+
+
+def set_pinned_memory(total_mb=0, entries=0, maximum_mb=0):
+    _State.pinned_total = int(total_mb * MB)
+    _State.pinned_entries = int(entries)
+    _State.pinned_max = int(maximum_mb * MB)
+    _sync_memory_management()
+
+
+class FakeModelPatcher:
+    """The ``ModelPatcher`` surface the flush and forensics read (spec L-16)."""
+
+    def __init__(self, model=None, size_bytes=1024 * MB, **overrides):
+        self.model = model if model is not None else MemoryModel()
+        self._size = size_bytes
+        self.patches = {}
+        self.backup = {}
+        self.backup_buffers = {}
+        self.object_patches = {}
+        self.pinned = []
+        self.model_loaded_weight_memory = size_bytes
+        self.model_offload_buffer_memory = 0
+        self.model_lowvram = False
+        self.lowvram_patch_counter = 0
+        self.patches_uuid = "uuid-a"
+        self.current_weight_patches_uuid = "uuid-a"
+        self.model_options = {"transformer_options": {}}
+
+        for key, value in overrides.items():
+            setattr(self, key, value)
+
+    def model_size(self):
+        return self._size
+
+
+class FakeLoadedModel:
+    """The ``LoadedModel`` surface, including Forge's own leak signal."""
+
+    def __init__(self, patcher=None, dead=False):
+        self.model = patcher if patcher is not None else FakeModelPatcher()
+        self._dead = dead
+
+    def is_dead(self):
+        return self._dead
+
+    def real_model(self):
+        return self.model.model
+
+    def model_size(self):
+        return self.model.model_size()
 
 
 class FakeOutOfMemoryError(Exception):
@@ -131,17 +237,47 @@ def _build_torch() -> types.ModuleType:
         return _State.driver_free, _State.driver_total
 
     def synchronize(device=None):
+        _State.call_log.append("torch.cuda.synchronize")
         _State.synchronize_calls += 1
+        if _State.synchronize_error is not None:
+            raise _State.synchronize_error
 
     def empty_cache():
         _State.empty_cache_direct_calls += 1
 
+    def memory_reserved(device=None):
+        if _State.memory_reserved_error is not None:
+            raise _State.memory_reserved_error
+        return _State.torch_reserved
+
+    def memory_allocated(device=None):
+        return _State.torch_reserved
+
+    def memory_stats(device=None):
+        if _State.memory_stats is None:
+            return {
+                "reserved_bytes.all.current": _State.torch_reserved,
+                "reserved_bytes.all.peak": _State.torch_reserved,
+                "allocated_bytes.all.current": _State.torch_reserved,
+                "num_alloc_retries": 0,
+                "num_ooms": 0,
+            }
+        return dict(_State.memory_stats)
+
     cuda.mem_get_info = mem_get_info
     cuda.synchronize = synchronize
     cuda.empty_cache = empty_cache
+    cuda.memory_reserved = memory_reserved
+    cuda.memory_allocated = memory_allocated
+    cuda.memory_stats = memory_stats
     cuda.is_available = lambda: True
+    cuda.get_device_name = lambda index=0: "FakeGPU 9000"
+    cuda.get_device_properties = lambda index=0: types.SimpleNamespace(total_memory=_State.driver_total)
 
     torch.cuda = cuda
+    torch.device = FakeDevice
+    torch.version = types.SimpleNamespace(cuda="12.4")
+    torch.__version__ = "2.5.0+fake"
     torch.OutOfMemoryError = FakeOutOfMemoryError
     # Deliberately no torch.AcceleratorError: this is the Torch shape in which
     # Forge's is_oom() falls back to RuntimeError, the case that makes the base
@@ -173,20 +309,43 @@ def _build_memory_management() -> types.ModuleType:
         return _State.forge_free
 
     def unload_all_models():
+        _State.call_log.append("unload_all_models")
         _State.unload_calls += 1
         if _State.unload_error is not None:
             raise _State.unload_error
 
     def soft_empty_cache(force=False):
+        _State.call_log.append("soft_empty_cache")
         _State.empty_cache_calls += 1
+        if _State.empty_cache_error is not None:
+            raise _State.empty_cache_error
+
+        # Model the driver actually handing memory back, so before/after
+        # numbers in a FlushReport are not both the same. The budget is
+        # consumed, so the two releases in one deep flush share it rather than
+        # each returning the full amount.
+        if _State.release_frees_bytes:
+            released = min(_State.release_frees_bytes, _State.torch_reserved)
+            _State.release_frees_bytes -= released
+            _State.torch_reserved -= released
+            _State.driver_free += released
+
+    def get_torch_device():
+        return FakeDevice(_State.device_type)
 
     module.is_oom = is_oom
     module.get_free_memory = get_free_memory
     module.unload_all_models = unload_all_models
     module.soft_empty_cache = soft_empty_cache
+    module.get_torch_device = get_torch_device
     module.OOM_EXCEPTION = OOM_EXCEPTION
     module.ACCELERATOR_ERROR = ACCELERATOR_ERROR
     module.logger = logging.getLogger("memory_management")
+
+    module.current_loaded_models = []
+    module.TOTAL_PINNED_MEMORY = 0
+    module.PINNED_MEMORY = []
+    module.MAX_PINNED_MEMORY = 0
 
     return module
 
@@ -285,8 +444,23 @@ INSTALLED_MODULES = (
 )
 
 
+_installed = False
+
+
 def install() -> None:
-    """Install the fake modules into ``sys.modules``."""
+    """Install the fake modules into ``sys.modules``.
+
+    Idempotent: several test modules import this, and rebuilding the module
+    objects on a second call would leave already-imported code pointing at the
+    old ones - including ``task_integration``'s captured ``Task.work``.
+    """
+    global _installed
+
+    if _installed:
+        _State.reset()
+        return
+
+    _installed = True
     _State.reset()
 
     backend = types.ModuleType("backend")
@@ -321,8 +495,97 @@ def install() -> None:
     sys.modules["modules_forge"] = modules_forge
     sys.modules["modules_forge.main_thread"] = main_thread
 
+    _sync_memory_management()
+
 
 def set_memory(driver_free_mb: float, forge_free_mb: float, torch_reusable_mb: float = 0.0) -> None:
     _State.driver_free = int(driver_free_mb * MB)
     _State.forge_free = int(forge_free_mb * MB)
     _State.torch_reusable = int(torch_reusable_mb * MB)
+
+
+def set_reserved(torch_reserved_mb: float) -> None:
+    _State.torch_reserved = int(torch_reserved_mb * MB)
+
+
+# --------------------------------------------------------------------------
+# Deep flush helpers
+# --------------------------------------------------------------------------
+class RecordingGC:
+    """Stand-in for the ``gc`` module that records every collect() call.
+
+    ``vram_guard.flush`` does ``import gc`` and calls ``gc.collect()``, so a
+    test can swap the module attribute for one of these and then assert on the
+    *interleaving* of collections and cache releases - which is the whole point
+    of spec AT-14 and AT-15.
+    """
+
+    def __init__(self, results=None):
+        #: Values collect() returns, in order; the last one repeats.
+        self.results = list(results) if results else [0]
+        self.calls = 0
+
+    def collect(self, *args, **kwargs):
+        if args or kwargs:
+            raise AssertionError("gc.collect() must be called with no generation (spec F-3)")
+
+        _State.call_log.append("gc.collect")
+        index = min(self.calls, len(self.results) - 1)
+        self.calls += 1
+        return self.results[index]
+
+
+# --------------------------------------------------------------------------
+# Synthetic object graph for the attribution tests (spec 18.15)
+# --------------------------------------------------------------------------
+FAKE_FORGE_ROOT = "/fake/forge"
+
+
+class LeakTarget:
+    """A weakref-able stand-in for a raw model the analysis chases."""
+
+    def __init__(self):
+        self.payload = [0] * 8
+
+    def __repr__(self):
+        return f"<{type(self).__name__}>"
+
+
+def named_target(class_name="KModel"):
+    """A LeakTarget whose *class name* is what a report would print.
+
+    The analysis records ``type(obj).__name__``, so a test that wants a report
+    to read like the real thing needs a real class of that name.
+    """
+    return type(class_name, (LeakTarget,), {})()
+
+
+def make_source_module(module_name: str, file_path: str, register: bool = True):
+    """A module object that claims to live at ``file_path``."""
+    module = types.ModuleType(module_name)
+    module.__file__ = file_path
+    if register:
+        sys.modules[module_name] = module
+    return module
+
+
+def make_holder_class(module):
+    """A class whose instances resolve back to ``module``'s file.
+
+    ``attribution.resolve_node`` places an instance through
+    ``type(obj).__module__`` and ``sys.modules``, so the module must be
+    registered for this to resolve - the caller is responsible for removing it.
+    """
+
+    class Holder:
+        def __init__(self):
+            self.cached_model = None
+
+    Holder.__module__ = module.__name__
+    Holder.__qualname__ = "Holder"
+    module.Holder = Holder
+    return Holder
+
+
+def forget_source_module(module_name: str) -> None:
+    sys.modules.pop(module_name, None)

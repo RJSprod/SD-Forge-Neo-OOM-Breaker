@@ -23,7 +23,9 @@ Test-to-spec mapping:
 
 import logging
 import os
+import shutil
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -32,7 +34,7 @@ from tests import fakes  # noqa: E402
 
 fakes.install()
 
-from vram_guard import MB, compatibility, guard, settings, state, task_integration  # noqa: E402
+from vram_guard import MB, compatibility, guard, reporting, settings, state, task_integration  # noqa: E402
 from vram_guard.guard import VRAMGuardAbort  # noqa: E402
 
 logging.getLogger("VRAM Guard").setLevel(logging.CRITICAL)
@@ -64,6 +66,12 @@ class GuardTestCase(unittest.TestCase):
         fakes.state.reset()
         state.reset_state()
         configure()
+        # Any cleanup that runs the deep flush mirrors its output to disk;
+        # keep that out of the checkout's own logs/ directory.
+        logs = tempfile.mkdtemp(prefix="vram-guard-tests-")
+        reporting.set_logs_dir(logs)
+        self.addCleanup(reporting.set_logs_dir, None)
+        self.addCleanup(shutil.rmtree, logs, True)
         # 64 KB per latent element: a (2, 4, 64, 64) batch estimates at 512 MB,
         # which keeps the memory numbers in the tests readable.
         self.model = fakes.MemoryModel(bytes_per_pixel_unit=64 * 1024)
@@ -227,6 +235,12 @@ class TestHeadroomAbort(GuardTestCase):
 class TestCleanupOrdering(GuardTestCase):
     def setUp(self):
         super().setUp()
+        # Pins the *legacy* reclaim path: unload_all_models() followed by one
+        # soft_empty_cache(). Spec F-14 requires that path to stay reachable
+        # and byte-identical when the deep flush is switched off, and this is
+        # the test that proves it. The deep-flush path at the same task
+        # boundary is covered in tests/test_flush.py (AT-20).
+        configure(vram_guard_deep_flush=False)
         task_integration.install()
 
     def tearDown(self):
@@ -267,7 +281,7 @@ class TestCleanupOrdering(GuardTestCase):
         self.assertEqual(fakes.state.empty_cache_calls, 1)
 
     def test_cleanup_is_skipped_when_auto_unload_is_off(self):
-        configure(vram_guard_auto_unload=False)
+        configure(vram_guard_auto_unload=False, vram_guard_deep_flush=False)
         fakes.set_memory(driver_free_mb=100, forge_free_mb=100)
         wrapper = self.install_and_get_wrapper()
 
@@ -765,6 +779,9 @@ class TestRealOOMUnchanged(GuardTestCase):
 class TestReportedUserScenario(GuardTestCase):
     def setUp(self):
         super().setUp()
+        # As in TestCleanupOrdering: this scenario pins the legacy call counts,
+        # so it runs with the deep flush off (spec F-14 / AT-20).
+        configure(vram_guard_deep_flush=False)
         task_integration.install()
 
     def tearDown(self):

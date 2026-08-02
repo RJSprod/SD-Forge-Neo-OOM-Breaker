@@ -16,7 +16,7 @@ from typing import Any, Callable, Optional
 
 from . import EXTENSION_NAME, logger
 from .guard import ADVICE, VRAMGuardAbort
-from .settings import read_settings
+from .settings import read_flush_settings, read_settings
 from .state import clear_state, get_state, reset_state
 
 PATCH_MARKER = "_forge_neo_vram_guard_task_patch"
@@ -26,14 +26,47 @@ _original_work: Optional[Callable] = None
 CLEANUP_OK = f"Forge models were unloaded. {ADVICE}"
 CLEANUP_FAILED = f"Forge model unload FAILED - see console for details. {ADVICE}"
 CLEANUP_DISABLED = f"Automatic model unload is disabled. {ADVICE}"
+CLEANUP_RESIDUAL = (
+    "Forge models were unloaded but {residual} MB of VRAM did not come back - see the leak report. "
+    f"{ADVICE}"
+)
+
+
+def _cleanup_stages() -> frozenset:
+    """Deep-flush stages whose failure means the *reclaim* failed."""
+    from . import flush as flush_module
+
+    return frozenset(
+        (
+            flush_module.STAGE_UNLOAD,
+            flush_module.STAGE_RELEASE_FIRST,
+            flush_module.STAGE_RELEASE_SECOND,
+        )
+    )
+
+
+def _legacy_cleanup() -> None:
+    """The reclaim this extension shipped before the deep flush existed.
+
+    Kept byte-identical so that turning the deep flush off restores exactly the
+    previous behaviour, which is what spec F-14 and acceptance tests AT-4 and
+    AT-13 pin down.
+    """
+    from backend import memory_management
+
+    memory_management.unload_all_models()
+    memory_management.soft_empty_cache()
 
 
 def _run_cleanup() -> str:
-    """Unload Forge models and release cached CUDA blocks.
+    """Reclaim VRAM after a guard abort has unwound out of the sampling stack.
 
-    Runs only after a guard abort has unwound out of the sampling stack, and at
-    most once per trip (spec S-3). A cleanup failure is logged but never hides
-    the original abort message (spec section 10).
+    Runs at most once per trip (spec S-3). A cleanup failure is logged but never
+    hides the original abort message (spec section 10).
+
+    This is one of the three legal ``deep_flush()`` call sites (spec F-8): the
+    sampling stack has already unwound by the time ``Task.work`` sees the abort,
+    so the heavier sequence cannot run under a live sampler.
     """
     state = get_state()
 
@@ -46,16 +79,65 @@ def _run_cleanup() -> str:
     state.cleanup_done = True
 
     try:
-        from backend import memory_management
-
-        memory_management.unload_all_models()
-        memory_management.soft_empty_cache()
+        flush_settings = read_flush_settings()
     except Exception:
-        logger.exception("VRAM Guard cleanup failed")
+        logger.exception("VRAM Guard: could not read the flush settings; using the plain cleanup")
+        flush_settings = None
+
+    if flush_settings is None or not flush_settings.deep_flush:
+        try:
+            _legacy_cleanup()
+        except Exception:
+            logger.exception("VRAM Guard cleanup failed")
+            return CLEANUP_FAILED
+
+        logger.info("VRAM Guard: Forge models unloaded and unused CUDA cache released")
+        return CLEANUP_OK
+
+    # deep_flush() never raises (spec F-9), so no try/except is needed here;
+    # stage failures come back on the report instead.
+    from . import flush as flush_module
+
+    report = flush_module.deep_flush(flush_module.REASON_GUARD_ABORT, settings=flush_settings)
+    _mirror(report.to_console_lines())
+
+    # Only the stages the legacy path had can make this a *cleanup* failure. A
+    # measurement stage that could not read a memory statistic degrades the
+    # report, not the reclaim, and must not be announced as a failed unload.
+    failed = {stage for stage, _message in report.stage_failures}
+    if failed & _cleanup_stages():
         return CLEANUP_FAILED
 
-    logger.info("VRAM Guard: Forge models unloaded and unused CUDA cache released")
+    if report.residual_over_threshold:
+        return CLEANUP_RESIDUAL.format(residual=report.residual_bytes // (1024 * 1024))
+
     return CLEANUP_OK
+
+
+def _mirror(lines: list) -> None:
+    """Mirror flush output into ``logs/vram-guard.log`` (spec 18.10)."""
+    try:
+        from . import reporting
+
+        reporting.mirror_console(lines)
+    except Exception:
+        # A diagnostic that cannot be written must never break a generation.
+        pass
+
+
+def _run_pending_forensics() -> None:
+    """Honour a leak signal Forge raised on the hot path (spec L-34).
+
+    Called at the task boundary, never inline: Forge's own leak logger fires
+    from inside ``load_models_gpu()``.
+    """
+    try:
+        from . import forensics
+
+        forensics.note_lora_state()
+        forensics.run_pending()
+    except Exception:
+        logger.exception("VRAM Guard: scheduled leak analysis failed")
 
 
 def _final_message(exc: VRAMGuardAbort) -> tuple[str, str]:
@@ -138,6 +220,9 @@ def _patched_work(self) -> None:
             _delegate_to_forge(self, exc)
     finally:
         clear_state()
+        # This is the task boundary: the only place a scheduled forensics pass
+        # may run (spec L-34), and where the LoRA stack is sampled (L-20).
+        _run_pending_forensics()
 
 
 setattr(_patched_work, PATCH_MARKER, True)
@@ -182,3 +267,8 @@ def uninstall() -> None:
 
 def log_startup_settings() -> None:
     logger.info(f"{EXTENSION_NAME}: {read_settings().summary()}")
+
+    try:
+        logger.info(f"{EXTENSION_NAME}: {read_flush_settings().summary()}")
+    except Exception:
+        logger.exception(f"{EXTENSION_NAME}: could not read the flush settings")

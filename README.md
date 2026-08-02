@@ -77,6 +77,24 @@ infotext.
 | **Strict mode** | off | If the guard's own check throws, abort instead of proceeding unprotected. |
 | **Debug logging** | off | One console line per sampling step. Very verbose. |
 
+And, for [deep flush](#deep-vram-flush) and [leak reports](#leak-attribution-logging):
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| **Use deep flush after a guard abort** | on | Run the measured reclaim sequence instead of the plain unload + cache release. |
+| **Maximum GC passes per flush** | 3 | Upper bound on the convergent collection loop. Range 1–5. |
+| **Residual VRAM that counts as a leak (MB)** | 512 | Allocator-reserved memory still held after a full flush, above which a leak report is written. Range 0–8192. |
+| **Flush console verbosity** | `summary` | `silent` logs only a residual over threshold; `verbose` adds a per-stage line. |
+| **Write a leak report when memory is not reclaimed** | on | Walk the reference graph and name the holder. Written to `logs/`, never uploaded. |
+| **Also run when Forge reports a leak itself** | off | Watch Forge's own *"Potential memory leak detected"* log record and analyse at the next task boundary. |
+| **Referrer graph depth** | 4 | How many hops out from the retained model the analysis looks. Range 1–8. |
+| **Analysis time budget (s)** | 10.0 | The walk stops and marks itself `truncated` rather than running past this. Range 1–60. |
+| **Leak reports to keep** | 20 | Older reports in `logs/` are deleted. Range 1–200. |
+| **Redact your home directory in reports** | on | Replace your home directory with `~` and the Forge folder with `<FORGE>`. Turn off only for local debugging. |
+
+Two buttons live on the **VRAM Guard** tab: **Deep flush VRAM now** and
+**Diagnose VRAM leak now**.
+
 ### The abort rule
 
 ```
@@ -201,6 +219,179 @@ immediately.
 
 ---
 
+## Deep VRAM flush
+
+Preventing the allocation is only half the job. Getting the memory *back* is the
+other half, and Forge Neo's own reclaim path has three defects:
+
+1. **Inverted ordering.** `modules/sd_models.py::unload_model_weights()` calls
+   `soft_empty_cache()` and *then* `gc.collect()`. Whatever that final collect
+   frees stays parked in PyTorch's caching allocator with no later
+   `empty_cache()` to hand it back. The **Settings → Actions → Unload models**
+   button and `POST /sdapi/v1/unload-checkpoint` both inherit this.
+2. **The flush can be skipped.** `free_memory()` only releases the cache
+   unconditionally when at least one model was actually popped. When nothing
+   unloads — precisely the stuck-model case — a heuristic can decline to flush.
+3. **One `gc.collect()` is too few.** `ModelPatcher` defines `__del__` and
+   `LoadedModel` installs `weakref.finalize` callbacks. Finalizers run *during*
+   a collection pass, so objects that only become unreachable *because* a
+   finalizer ran are not collected until the next pass.
+
+The deep flush is a measured sequence that fixes all three:
+
+| # | Stage | Why |
+| --- | --- | --- |
+| 0 | Measure | Nothing is reclaimed without a before/after number. |
+| 1 | `torch.cuda.synchronize()` | Pending async work holds blocks. Cheap here, forbidden in the hot path. |
+| 2 | `unload_all_models()` | Forge's own model eviction. |
+| 3 | `gc.collect()` ×N | Run finalizers and drop cycles **before** releasing the cache. Stops early when a pass collects zero. |
+| 4 | `soft_empty_cache()` | Return now-unreferenced blocks to the driver. |
+| 5 | `gc.collect()` | Catch what stage 4 and its finalizers released. |
+| 6 | `soft_empty_cache()` | **The step Forge is missing:** hand back what stage 5 freed. |
+| 7 | Measure | Compute reclaimed and residual. |
+| 8 | Assess | Decide whether to write a leak report. |
+
+It runs at three places only — after a guard abort has unwound, from the manual
+button, or from an explicit call. Never under a live sampling stack: `flush.py`
+imports nothing from `guard.py`, and vice versa. It never raises; a stage that
+fails records itself and the rest still runs.
+
+```
+VRAM Guard deep flush (guard-abort) completed in 1.84s
+Reclaimed: 6104 MB    Residual: 1892 MB    Threshold: 512 MB
+Driver-free: 108 MB -> 6212 MB    Torch reserved: 7994 MB -> 1892 MB
+Pinned host memory: 3072 MB (system RAM; not released by cache flush)
+GC passes: 3 (collected 41871, 2260, 0)
+Models still loaded: KModel, JointTextEncoder
+Models DEAD (raw model outlived its patcher): KModel
+Residual is above threshold: 1892 MB is held by a live reference that garbage collection cannot reach.
+A process restart is the only in-session remedy; the CUDA context itself (estimated 612 MB) never returns before process exit.
+Leak attribution report written to: logs/leak-report-20260802-141233.md
+```
+
+### "Back to what it was before initialisation" is not achievable
+
+The extension reports deltas and never claims otherwise. Three things never come
+back in-process, and the report keeps them in separate columns:
+
+| Component | Typical size | Released by |
+| --- | --- | --- |
+| CUDA context (driver, kernels, cuBLAS/cuDNN workspaces) | ~300–800 MB | Process exit only |
+| Pinned host allocations | up to 45% of system RAM on Windows with `--pin-shared-memory` | `unpin_memory()`, **not** `empty_cache()`. This is system RAM, not VRAM — and it is what "forced into system RAM" usually means. |
+| Live tensors held by a third party | unbounded | Nothing, until the holder lets go |
+
+If residual VRAM stays above the threshold after a full sequence, that memory is
+held by a live reference garbage collection cannot reach, and a process restart
+is the only in-session remedy. The report says exactly that.
+
+---
+
+## Leak attribution logging
+
+When memory does not come back, the useful question is not *how much leaked* but
+**who is holding it, and where in their code.**
+
+Python cannot free an object that is still referenced, and `gc.get_referrers()`
+returns the objects that reference it. The analysis walks that graph a few hops
+out from the retained model, resolves each node back to a source file, and maps
+the file to an owner:
+
+| Path | Owner |
+| --- | --- |
+| `extensions/<name>/…` | that extension, by the directory name you would type to disable it |
+| `extensions-builtin/<name>/…` | that built-in extension |
+| `modules/…`, `modules_forge/…` | Forge core |
+| `backend/…` | Forge backend, down to the subpackage |
+| `venv/…/site-packages/<pkg>/…` | that library |
+
+Owners are ranked by shortest chain, then by node quality (a live frame is an
+exact call site and beats a bare `dict`), then by chain count. **A suspect is
+named only when its shortest chain is strictly shorter than the runner-up's** —
+on a tie the report says *inconclusive* and lists them, because a confident
+wrong answer is worse than an honest ambiguous one. Forge itself is eligible: if
+the leak is in `ModelPatcher.backup` or `current_loaded_models`, the report says
+so instead of blaming whichever extension happens to be nearest.
+
+The report also captures what discriminates between known failure modes:
+`ModelPatcher` counts (`patches`, `backup`, `backup_buffers`, `object_patches`,
+`pinned`, lowvram flags, whether `patches_uuid` still matches), the count of
+modules carrying a `WeightPatch` weight/bias function, pinned host memory, and
+`torch.cuda.memory_stats()` including `num_alloc_retries` and `num_ooms`.
+
+### The analyzer's own safety
+
+`gc.get_referrers()` is the most dangerous call in this design: it hands out
+strong references to arbitrary live objects, so careless use turns the
+diagnostic into the leak. Therefore:
+
+- Every node is converted to strings at the moment of visit and the reference is
+  dropped. The frontier is a bounded transient list cleared in a `finally`.
+- Targets are captured as **weak** references only.
+- The analyzer excludes its own frames and module by filename, so it can never
+  appear in its own results — but nodes attributed to this extension are still
+  counted, so it can be audited for being the leak itself.
+- Weak references, `weakref.finalize` callbacks and `WeakValueDictionary`
+  internals are classified non-retaining and are never named as culprits.
+- After the walk a further `gc.collect()` re-checks the targets. If an object
+  became collectable only *because* the analysis ran, the report is marked
+  `analysis_perturbed` and downgraded to advisory.
+- Depth, node-count and wall-clock budgets each terminate the walk and mark the
+  report `truncated`.
+- It never runs during sampling, never on a timer, and never at startup.
+
+### Output
+
+Written to `<extension>/logs/`, which is gitignored:
+
+| File | Purpose |
+| --- | --- |
+| `leak-report-<YYYYMMDD-HHMMSS>.md` | One human-readable report per event, paste-ready. Written atomically, so a half-written report is never handed to an analyst. |
+| `leak-events.jsonl` | Append-only, one JSON object per event. Machine-diffable across sessions; rotates at 8 MB. |
+| `vram-guard.log` | Rolling console mirror at verbose level. |
+
+Each report carries a `fingerprint_id` — a short hash over the suspect, the
+chain shape, the retained class and the Forge commit — so two users hitting the
+same bug file collapsible reports. The inventory of every installed extension
+with its exact commit is what makes a suspect's name actionable.
+
+A read-only or full filesystem logs **one** console warning and degrades to
+console-only output. Failure to write a diagnostic never breaks a generation.
+
+### What the logs contain, and what they never contain
+
+Reports are designed to be pasted verbatim into a GitHub issue, so they carry no
+personally identifying information:
+
+**Never written.** Prompts, negative prompts, seeds, image data, generated-image
+filenames — none of these are ever *read*, so none can leak. Neither is the name
+of any checkpoint, LoRA, VAE or embedding file. Where the spec this was built
+from asked for a LoRA basename, the implementation writes a short one-way digest
+instead: two reports can still be compared, and neither names a file. Every
+string on its way to disk passes a final scrub that replaces anything ending in
+a model-file extension, so a name cannot survive even by accident.
+
+**Model "names" that do appear** are Python class names from Forge's own source
+— `KModel`, `IntegratedAutoencoderKL`, `ModelPatcher`. They identify the
+architecture in play and are necessary for the diagnosis; they never identify a
+file you loaded.
+
+**Command-line arguments** keep their flag names, because those change memory
+behaviour and are the point of the fingerprint. Every value that is not plainly
+numeric is *dropped*, not merely redacted — stronger than filtering
+"path-bearing" arguments, and it means a path, a model name or a credential
+cannot survive whatever the flag was called.
+
+**Paths** have your home directory replaced with `~` and the Forge folder with
+`<FORGE>`, and your account name is replaced with `<user>` wherever it appears.
+Turning **Redact your home directory in reports** off is for local debugging
+only; the report then opens with a warning saying it should not be shared, and
+still scrubs model file names.
+
+**Nothing is uploaded.** The extension contains no network code at all — a test
+asserts this by scanning its own source.
+
+---
+
 ## Defense in depth: turn off NVIDIA's sysmem fallback
 
 The guard covers the diffusion forward. For everything it cannot see, configure
@@ -229,7 +420,12 @@ this setting for you. See
 | Task integration | `vram_guard/task_integration.py` | Adds a `VRAMGuardAbort` branch to `Task.work`; runs cleanup after unwind. |
 | Compatibility | `vram_guard/compatibility.py` | Startup symbol sweep and per-pass processing-object checks. |
 | Settings | `vram_guard/settings.py` | Settings-tab options and the hot-path settings snapshot. |
-| Entry point | `scripts/vram_guard.py` | Forge script; installs hooks in `process_before_every_sampling`. |
+| Deep flush | `vram_guard/flush.py` | `deep_flush()` and `FlushReport`. Imports nothing from `guard.py`. |
+| Leak analysis | `vram_guard/forensics.py` | Weak target capture, referrer traversal, ranking, supplementary evidence. |
+| Attribution | `vram_guard/attribution.py` | Pure path→owner and node→location mapping. No Forge, Torch or filesystem. |
+| Reporting | `vram_guard/reporting.py` | Redaction, Markdown/JSONL rendering, atomic writes, rotation. |
+| Environment | `vram_guard/environment.py` | Fingerprint and extension inventory. |
+| Entry point | `scripts/vram_guard.py` | Forge script; installs hooks in `process_before_every_sampling`; hosts the two action buttons. |
 
 **Ordering matters.** Cleanup never runs inside the wrapper — unloading models
 while the sampler is still on the stack is exactly what the design forbids. The
@@ -247,7 +443,7 @@ patcher.
 `apply_model` Forge hands it, so it keeps working across checkpoint swaps
 without holding a strong reference to an obsolete patcher.
 
-### Two deliberate deviations from the spec
+### Deliberate deviations from the spec
 
 1. **`VRAMGuardAbort` derives from `Exception`, not `RuntimeError`.** Forge's
    `memory_management.is_oom()` reads:
@@ -271,6 +467,40 @@ without holding a strong reference to an obsolete patcher.
    `ModelPatcher` in `backend.patcher.base`. The compatibility check verifies
    both the definition site and the class the sampler actually uses.
 
+3. **The flush reads its own settings snapshot.** The spec has `deep_flush()`
+   take a `GuardSettings`. `GuardSettings` is rebuilt on *every sampling step*,
+   so every field added to it costs a settings lookup per step forever. The ten
+   flush and forensics options live on a separate `FlushSettings`, read at most
+   once per flush, and the hot-path snapshot is unchanged.
+
+4. **The action buttons live on a tab, not in the settings section.** The spec
+   asks for them inside Settings → System → VRAM Guard. Forge exposes no
+   supported way for an extension to add a *clickable* component to a settings
+   section — `OptionInfo` builds value widgets, and the Actions block in
+   `modules/ui_settings.py` is hardcoded — and the rule that Forge's own UI
+   stays Forge's rules out patching it. The settings themselves are registered
+   exactly where the spec asks; only the buttons moved.
+
+5. **LoRA references are digests, not basenames.** The spec asks for the last N
+   LoRA filenames, basename only. A basename is still a name the user chose, so
+   the implementation records a short one-way digest instead. It preserves the
+   only property the spec wanted from it — telling whether two reports ran the
+   same stack — while writing no name at all.
+
+6. **`self` is matched before `extension`, not after.** The spec's attribution
+   table lists "path of this extension" last. This extension *lives* under
+   `extensions/`, so any other order would file its own frames under `extension`
+   and defeat the exclusion the spec requires two rules later.
+
+7. **AT-14–AT-31 live in `tests/test_flush.py` and `tests/test_forensics.py`.**
+   The spec says to extend `tests/test_guard.py`; at 990 lines it was already at
+   the limit of what one file should hold. `run_tests.py` discovers all three,
+   so `python run_tests.py` and `python run_tests.py <TestCase>` are unchanged.
+   Two existing classes — `TestCleanupOrdering` and `TestReportedUserScenario` —
+   now set `vram_guard_deep_flush=False` explicitly, because they assert the
+   exact *legacy* call counts, which is what the spec wanted preserved. The
+   deep-flush path at the same task boundary has its own tests.
+
 ### If the guard's own check fails
 
 Default policy is **fail open**: the check is skipped, the generation proceeds
@@ -282,14 +512,19 @@ Enable **Strict mode** to fail closed and abort instead.
 ## Tests
 
 ```
-python run_tests.py          # 65 tests, no GPU, no Forge, no dependencies
+python run_tests.py          # 179 tests, no GPU, no Forge, no dependencies
 python run_tests.py -v
 python run_tests.py TestDryRun
+python run_tests.py test_flush
 ```
 
 `tests/fakes.py` stands in for the slice of Forge and Torch the guard touches —
 including a verbatim copy of Forge's `is_oom()` and `Task.work()`, so the tests
-exercise the real interaction and not a friendlier version of it.
+exercise the real interaction and not a friendlier version of it. It also
+provides a recording stand-in for `gc`, so stage *ordering* can be asserted
+directly, and a synthetic object graph — a fake "extension" module holding a
+fake model — so attribution is tested without a GPU, without Forge and without a
+real leak.
 
 Coverage maps 1:1 onto the specification's acceptance tests:
 
@@ -308,10 +543,31 @@ Coverage maps 1:1 onto the specification's acceptance tests:
 | AT-11 | A missing symbol disables the extension |
 | AT-12 | Real OOM still reports `OOM`; ordinary errors keep Forge's formatting |
 | AT-13 | The reported 108.54 MB scenario, end to end, including message format |
+| AT-14 | Stage order is exactly unload → collect → empty → collect → empty |
+| AT-15 | The final `soft_empty_cache()` is strictly after the last `gc.collect()` — the regression test for Forge's inverted ordering |
+| AT-16 | The GC loop stops early at zero, never exceeds the maximum, records every count |
+| AT-17 | A failing stage is recorded; later stages still run |
+| AT-18 | `deep_flush()` never raises — any stage, any combination, non-CUDA device, concurrent call, broken settings store |
+| AT-19 | Residual above threshold invites forensics exactly once; below threshold, never |
+| AT-20 | With deep flush off the call sequence is the legacy two calls; with it on, the deep sequence runs at the same boundary |
+| AT-21 | A `LoadedModel` whose `is_dead()` is true is named in `dead_models_after` |
+| AT-22 | The `FlushReport` holds no strong reference and contains only primitives |
+| AT-23 | A model held from `extensions/foo/…` is attributed to extension `foo` |
+| AT-24 | A model held from `backend/patcher/base.py` is attributed to the Forge backend, not an extension |
+| AT-25 | Weakrefs, proxies, finalizers and weak containers are non-retaining; nothing retained means fragmentation, not a leak |
+| AT-26 | Two owners at equal distance produce `inconclusive` and name no suspect |
+| AT-27 | After `analyze()` returns, a weakref'd target is collectable with the report still alive |
+| AT-28 | The analyzer's own module and frames never appear in its results |
+| AT-29 | Depth, node-budget and time-budget limits each terminate the walk and set `truncated` |
+| AT-30 | The path table on POSIX and Windows paths, including `extensions-builtin`, `site-packages`, and a Forge root containing the word "extensions" |
+| AT-31 | Redaction removes home and Forge root; no prompt, seed, image or model filename appears; an unusable `logs/` degrades to console with one warning |
 
 AT-2, AT-3 and AT-13 are also worth reproducing on real hardware: set the hard
 floor above your card's actual free VRAM (e.g. 24000 MB) and start any
-generation — the guard should trip before the first step advances.
+generation — the guard should trip before the first step advances. AT-15 is the
+one change worth proposing upstream: reordering those two lines in
+`unload_model_weights()` fixes the defect for every Forge Neo user, extension or
+not.
 
 ---
 
@@ -329,6 +585,15 @@ generation — the guard should trip before the first step advances.
   PyTorch cache blocks. It does not destroy the CUDA context, free another
   process's memory, or free live tensors a leaking extension is still holding.
   `nvidia-smi` will not read 0 MB afterwards.
+- The deep flush reclaims what is reclaimable and measures the rest. It does not
+  fix a leak, unload a third party's tensors, kill the process, or disable an
+  extension.
+- A leak report is **evidence, not a verdict**. It says "this file holds a
+  reference", which may be entirely legitimate. It never asserts a bug in the
+  named extension and never blames by reputation.
+- Attribution is by source path. Code that holds a model from a C extension, a
+  compiled callback or a thread with no Python frame can leave the analysis with
+  nothing to name; the report says `inconclusive` rather than guessing.
 - The guard does not fix the underlying VRAM leak or unexpected retained
   allocation that put you in this state — that belongs in Forge Neo itself.
 - It will not retry for you: no automatic resolution reduction, batch-size
