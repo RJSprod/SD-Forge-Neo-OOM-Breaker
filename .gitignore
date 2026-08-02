@@ -1,3 +1,7 @@
 __pycache__/
 *.py[cod]
 .pytest_cache/
+
+# Leak reports, the append-only event log and the console mirror (spec 18.10).
+# These are local diagnostics: they stay on the machine that produced them.
+logs/
