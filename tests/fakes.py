@@ -82,6 +82,126 @@ class FakeProcessing:
         self.sd_model = types.SimpleNamespace(forge_objects=FakeForgeObjects(unet))
 
 
+# --------------------------------------------------------------------------
+# Reference-image state (the slice ``vram_guard.references`` touches)
+# --------------------------------------------------------------------------
+class FakeEngine:
+    """Stand-in for ``ForgeDiffusionEngine``'s reference holders.
+
+    Only the two attributes matter: ``ini_latent`` is where every edit engine
+    stashes the img2img input image, and ``ref_latents`` is where ImageStitch's
+    references accumulate.
+    """
+
+    def __init__(self, ini_latent=None, ref_latents=None):
+        self.ini_latent = ini_latent
+        self.ref_latents = list(ref_latents) if ref_latents else []
+
+
+class FakeImageStitch:
+    """Stand-in for the built-in ImageStitch script.
+
+    Reproduces the two things ``references`` depends on: the class name, and
+    ``cached_parameters`` being a *class* attribute shared by the txt2img and
+    img2img instances - which is exactly why a stale key survives a tab switch.
+    """
+
+    cached_parameters = None
+
+    def __init__(self, args_from: int = 0, args_to: int = 3):
+        self.args_from = args_from
+        self.args_to = args_to
+
+    @staticmethod
+    def reset_references(p):
+        p.clear_prompt_cache()
+        p.sd_model.clear_references()
+
+
+class FakeScriptRunner:
+    def __init__(self, alwayson_scripts=None):
+        self.alwayson_scripts = list(alwayson_scripts) if alwayson_scripts else []
+
+
+class FakePass:
+    """Stand-in for a live ``StableDiffusionProcessing``.
+
+    ``cached_c`` / ``cached_uc`` default to aliases of the class lists, the way
+    Forge's ``__post_init__`` sets them up - so a test can prove that resetting
+    only the class attribute would leave this pass reading the old objects.
+    """
+
+    def __init__(
+        self,
+        *,
+        init_images=None,
+        firstpass_image=None,
+        scripts=None,
+        script_args=None,
+        hires: bool = False,
+    ):
+        self.init_images = init_images
+        self.firstpass_image = firstpass_image
+        self.scripts = scripts
+        self.script_args = script_args
+
+        processing = sys.modules.get("modules.processing")
+        base = processing.StableDiffusionProcessing
+        self.cached_c = base.cached_c
+        self.cached_uc = base.cached_uc
+
+        if hires:
+            txt2img = processing.StableDiffusionProcessingTxt2Img
+            self.cached_hr_c = txt2img.cached_hr_c
+            self.cached_hr_uc = txt2img.cached_hr_uc
+
+
+def imagestitch_pass(enable: bool, references_value, **kwargs) -> FakePass:
+    """A pass carrying an ImageStitch declaration, args laid out as Forge does."""
+    script = FakeImageStitch(args_from=0, args_to=3)
+    return FakePass(
+        scripts=FakeScriptRunner([script]),
+        script_args=[enable, references_value, 1024],
+        **kwargs,
+    )
+
+
+def set_engine(engine) -> None:
+    """Install ``engine`` as the loaded model ``references`` will find."""
+    sys.modules["modules.sd_models"].model_data.sd_model = engine
+
+
+def dynamic_args():
+    return sys.modules["backend.args"].dynamic_args
+
+
+def cond_caches() -> dict:
+    """The four class-level conditioning caches, by name."""
+    processing = sys.modules["modules.processing"]
+    return {
+        "cached_c": processing.StableDiffusionProcessing.cached_c,
+        "cached_uc": processing.StableDiffusionProcessing.cached_uc,
+        "cached_hr_c": processing.StableDiffusionProcessingTxt2Img.cached_hr_c,
+        "cached_hr_uc": processing.StableDiffusionProcessingTxt2Img.cached_hr_uc,
+    }
+
+
+def prime_cond_caches(value="CONDITIONING") -> None:
+    """Fill all four caches, so a test can see which ones a reset reaches."""
+    processing = sys.modules["modules.processing"]
+    processing.StableDiffusionProcessing.cached_c = [("key",), value, {}]
+    processing.StableDiffusionProcessing.cached_uc = [("key",), value, {}]
+    processing.StableDiffusionProcessingTxt2Img.cached_hr_c = [("key",), value, {}]
+    processing.StableDiffusionProcessingTxt2Img.cached_hr_uc = [("key",), value, {}]
+
+
+def install_scripts(*scripts) -> None:
+    """Register always-on scripts on both of Forge's runners."""
+    module = sys.modules["modules.scripts"]
+    module.scripts_txt2img = FakeScriptRunner(list(scripts))
+    module.scripts_img2img = FakeScriptRunner(list(scripts))
+
+
 class _State:
     """Mutable knobs the tests use to steer the fake environment."""
 
@@ -150,9 +270,42 @@ class _State:
         cls.release_frees_bytes = 0
 
         _sync_memory_management()
+        _reset_reference_state()
 
 
 state = _State
+
+
+def _reset_reference_state():
+    """Return every reference holder to its pristine, nothing-loaded state.
+
+    All of them are process-global in the real Forge, so without this a test
+    that leaves a reference behind would hand it to the next one - the very
+    failure mode being tested.
+    """
+    args = sys.modules.get("backend.args")
+    if args is not None:
+        args.dynamic_args.ref_latents = []
+        args.dynamic_args.concat_latent = None
+        args.dynamic_args.is_referencing = False
+
+    sd_models = sys.modules.get("modules.sd_models")
+    if sd_models is not None:
+        sd_models.model_data.sd_model = None
+
+    processing = sys.modules.get("modules.processing")
+    if processing is not None:
+        processing.StableDiffusionProcessing.cached_c = [None, None, None]
+        processing.StableDiffusionProcessing.cached_uc = [None, None, None]
+        processing.StableDiffusionProcessingTxt2Img.cached_hr_c = [None, None, None]
+        processing.StableDiffusionProcessingTxt2Img.cached_hr_uc = [None, None, None]
+
+    scripts = sys.modules.get("modules.scripts")
+    if scripts is not None:
+        scripts.scripts_txt2img = FakeScriptRunner()
+        scripts.scripts_img2img = FakeScriptRunner()
+
+    FakeImageStitch.cached_parameters = None
 
 
 def _sync_memory_management():
@@ -409,6 +562,80 @@ def _build_shared() -> types.ModuleType:
     return module
 
 
+def _build_args() -> types.ModuleType:
+    """``backend.args``, reproducing the parts of ``dynamic_args`` that matter.
+
+    A bare class with class attributes, exactly like the real one: every holder
+    here is process-global, which is the whole reason reference state outlives
+    the tab that set it.
+    """
+    module = types.ModuleType("backend.args")
+
+    class dynamic_args:
+        ref_latents: list = []
+        concat_latent = None
+        is_referencing: bool = False
+        krea2: bool = False
+        edit: bool = False
+        kontext: bool = False
+
+    module.dynamic_args = dynamic_args
+    return module
+
+
+def _build_sd_models() -> types.ModuleType:
+    """``modules.sd_models``, holding the loaded engine.
+
+    ``model_data.sd_model`` is a plain attribute here for the same reason the
+    extension reads it instead of ``shared.sd_model``: touching it must never
+    be able to load a checkpoint.
+    """
+    module = types.ModuleType("modules.sd_models")
+
+    class SdModelData:
+        def __init__(self):
+            self.sd_model = None
+
+    module.SdModelData = SdModelData
+    module.model_data = SdModelData()
+    return module
+
+
+def _build_processing() -> types.ModuleType:
+    """``modules.processing``, with the class-level conditioning caches.
+
+    Reproduces the sharing that makes the bug cross tabs: ``cached_c`` and
+    ``cached_uc`` live on the base class, and the two ``_hr_`` caches live on
+    the txt2img subclass where Forge's own ``clear_prompt_cache()`` misses them.
+    """
+    module = types.ModuleType("modules.processing")
+
+    class StableDiffusionProcessing:
+        cached_c = [None, None, None]
+        cached_uc = [None, None, None]
+
+        def clear_prompt_cache(self):
+            self.cached_c = [None, None, None]
+            self.cached_uc = [None, None, None]
+            StableDiffusionProcessing.cached_c = [None, None, None]
+            StableDiffusionProcessing.cached_uc = [None, None, None]
+
+    class StableDiffusionProcessingTxt2Img(StableDiffusionProcessing):
+        cached_hr_uc = [None, None, None]
+        cached_hr_c = [None, None, None]
+
+    module.StableDiffusionProcessing = StableDiffusionProcessing
+    module.StableDiffusionProcessingTxt2Img = StableDiffusionProcessingTxt2Img
+    return module
+
+
+def _build_scripts() -> types.ModuleType:
+    module = types.ModuleType("modules.scripts")
+    module.scripts_txt2img = FakeScriptRunner()
+    module.scripts_img2img = FakeScriptRunner()
+    return module
+
+
 def _build_patcher_modules() -> tuple[types.ModuleType, types.ModuleType]:
     base = types.ModuleType("backend.patcher.base")
     unet = types.ModuleType("backend.patcher.unet")
@@ -433,11 +660,15 @@ def _build_patcher_modules() -> tuple[types.ModuleType, types.ModuleType]:
 INSTALLED_MODULES = (
     "torch",
     "backend",
+    "backend.args",
     "backend.memory_management",
     "backend.patcher",
     "backend.patcher.base",
     "backend.patcher.unet",
     "modules",
+    "modules.processing",
+    "modules.scripts",
+    "modules.sd_models",
     "modules.shared",
     "modules_forge",
     "modules_forge.main_thread",
@@ -476,26 +707,39 @@ def install() -> None:
     patcher_base, patcher_unet = _build_patcher_modules()
     main_thread = _build_main_thread()
     shared = _build_shared()
+    args = _build_args()
+    sd_models = _build_sd_models()
+    processing = _build_processing()
+    scripts = _build_scripts()
 
+    backend.args = args
     backend.memory_management = memory_management
     backend.patcher = patcher
     patcher.base = patcher_base
     patcher.unet = patcher_unet
+    modules_pkg.processing = processing
+    modules_pkg.scripts = scripts
+    modules_pkg.sd_models = sd_models
     modules_pkg.shared = shared
     modules_forge.main_thread = main_thread
 
     sys.modules["torch"] = _build_torch()
     sys.modules["backend"] = backend
+    sys.modules["backend.args"] = args
     sys.modules["backend.memory_management"] = memory_management
     sys.modules["backend.patcher"] = patcher
     sys.modules["backend.patcher.base"] = patcher_base
     sys.modules["backend.patcher.unet"] = patcher_unet
     sys.modules["modules"] = modules_pkg
+    sys.modules["modules.processing"] = processing
+    sys.modules["modules.scripts"] = scripts
+    sys.modules["modules.sd_models"] = sd_models
     sys.modules["modules.shared"] = shared
     sys.modules["modules_forge"] = modules_forge
     sys.modules["modules_forge.main_thread"] = main_thread
 
     _sync_memory_management()
+    _reset_reference_state()
 
 
 def set_memory(driver_free_mb: float, forge_free_mb: float, torch_reusable_mb: float = 0.0) -> None:

@@ -11,6 +11,12 @@ never uses Forge's normal step-boundary interrupt (which cannot take effect
 until the current sampling step finishes — precisely the step you are trying to
 avoid).
 
+It also ships two things that grew out of the same work: a
+[deep VRAM flush](#deep-vram-flush) with [leak attribution](#leak-attribution-logging)
+for when memory does not come back, and an
+[unload for reference images](#unloading-reference-images) for when an edit
+model keeps conditioning on a picture you are no longer showing it.
+
 - **Target:** [Haoming02/sd-webui-forge-classic](https://github.com/Haoming02/sd-webui-forge-classic), branch `neo`
 - **Verified against:** commit `e847857c5307b99969678f0edfcd1242f769afc3` (2026-08-02)
 - **Dependencies:** none beyond what Forge Neo already ships
@@ -51,6 +57,7 @@ On startup you should see, in the console:
 Forge Neo VRAM Guard: compatibility checks passed (8 symbols, tested against Forge Neo e847857c53)
 Forge Neo VRAM Guard: task abort handler installed
 Forge Neo VRAM Guard: enabled=True headroom=512MB hard_floor=256MB auto_unload=True dry_run=False multiplier=1.00 pre_cfg_guard=False strict_mode=False
+Forge Neo VRAM Guard: auto_clear_references=False
 ```
 
 If your Forge build is missing a symbol the guard depends on, it prints one
@@ -92,8 +99,14 @@ And, for [deep flush](#deep-vram-flush) and [leak reports](#leak-attribution-log
 | **Leak reports to keep** | 20 | Older reports in `logs/` are deleted. Range 1–200. |
 | **Redact your home directory in reports** | on | Replace your home directory with `~` and the Forge folder with `<FORGE>`. Turn off only for local debugging. |
 
-Two buttons live on the **VRAM Guard** tab: **Deep flush VRAM now** and
-**Diagnose VRAM leak now**.
+And, for [reference images](#unloading-reference-images):
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| **Automatically unload reference images a generation did not ask for** | off | At the start of each generation, drop reference state carried over from an earlier one. A generation that declares its own references is never touched. |
+
+Three buttons live on the **VRAM Guard** tab: **Deep flush VRAM now**,
+**Diagnose VRAM leak now** and **Unload reference images**.
 
 ### The abort rule
 
@@ -392,6 +405,130 @@ asserts this by scanning its own source.
 
 ---
 
+## Unloading reference images
+
+**Symptom:** you generate in **img2img** with an edit model — Krea2 Edit,
+Qwen-Image-Edit, Flux Kontext, Flux.2 Klein, Anima Edit — then switch to
+**txt2img**, type a completely unrelated prompt with no reference image
+anywhere on screen, and the result is still visibly influenced by the img2img
+input image.
+
+It is not your imagination and it is not the LoRA. Reference state in Forge Neo
+is **process-global**. It does not belong to the tab, the task or the prompt,
+and nothing in a normal txt2img generation is guaranteed to clear it.
+
+### Why it happens
+
+Five holders, none of them scoped to a generation:
+
+| Holder | What it is | Cleared by |
+| --- | --- | --- |
+| `sd_model.ini_latent` | Your img2img input image | Only `get_learned_conditioning()`, as it consumes it |
+| `sd_model.ref_latents` | ImageStitch's reference images | Only `clear_references()`, which only ImageStitch calls |
+| `dynamic_args.ref_latents` | The encoded latents the diffusion forward actually reads | Only the `else` branch of `get_learned_conditioning()` |
+| `dynamic_args.concat_latent` | The Wan 2.2 I2V input latent | Only a checkpoint reload |
+| `dynamic_args.is_referencing` | ImageStitch's "this encode is a reference" flag | ImageStitch, at the end of its own loop |
+
+Every per-generation entry in that right-hand column runs inside
+`get_learned_conditioning()` — and Forge only calls that on a **conditioning
+cache miss**. The cache (`cached_c` / `cached_uc`) is a *class* attribute shared
+by the txt2img and img2img processing objects, and **Persistent Cond Cache** is
+on by default, so it survives across generations and across tabs.
+
+That is the whole bug, in three steps:
+
+1. **img2img, first run.** `p.init()` stashes your input image in `ini_latent`.
+   The cache misses, `get_learned_conditioning()` runs, consumes `ini_latent`
+   and sets it back to `None`. Correct.
+2. **img2img, second run** — same prompt, new seed or a different denoise, which
+   is the normal way anyone works. `p.init()` stashes the input image again. The
+   cache **hits**, so `get_learned_conditioning()` never runs, so `ini_latent` is
+   never consumed. The generation still looks right, because the encoded latents
+   from step 1 are still in `dynamic_args`. Nothing appears wrong.
+3. **txt2img, brand-new prompt.** The cache misses,
+   `get_learned_conditioning()` runs — and picks up the `ini_latent` left over
+   from step 2. Your unrelated prompt is now conditioned on the img2img image,
+   in the vision-language encoder *and* in the latent stream.
+
+There is a second, nastier path. ImageStitch sets `is_referencing = True`, loops
+over your references encoding each one, then sets it back to `False` — with no
+`try`/`finally`. Any exception in that loop (a VAE OOM condition on a large
+reference, an interrupt, a guard abort) leaves the flag **stuck on for the rest
+of the session**. From then on every img2img input image is *appended* to
+`ref_latents` instead of becoming the init image, and that list only ever grows.
+
+### What this extension does about it
+
+**Unload reference images** — the button on the VRAM Guard tab — clears all five
+holders, resets the conditioning cache built from them, and resets ImageStitch's
+own encode cache. Then it collects and releases the allocator cache, because the
+encoded latents live on the GPU. It reports what it dropped and what came back:
+
+```
+VRAM Guard unloaded reference state (manual) in 0.14s
+Cleared: img2img input image, encoded reference latents, conditioning cache
+Dropped: 2 encoded latent(s)
+Driver-free: 4210 MB -> 4602 MB    Torch reserved: 9312 MB -> 8920 MB
+Reclaimed: 392 MB (models stay loaded - the next generation does not reload the checkpoint)
+```
+
+**Automatically unload reference images a generation did not ask for** — the
+setting, **off by default** — does it for you, at the start of every generation,
+but only for state the generation did not declare. It is off by default because
+clearing reference state changes what a generation is conditioned on, and this
+extension does not do that uninvited.
+
+The rules it applies, in order:
+
+| | Condition | Action |
+| --- | --- | --- |
+| R-1 | `is_referencing` is on before any script has set it | Reset it, and say so — it means an earlier ImageStitch pass failed part-way |
+| R-2 | ImageStitch is off or empty for this pass | Clear `sd_model.ref_latents`, and reset ImageStitch's encode cache |
+| R-3 | This pass has no input image of its own | Clear `sd_model.ini_latent` |
+| R-4 | This pass declares no reference of any kind | Clear `dynamic_args.ref_latents` and `concat_latent` |
+| R-5 | Anything above actually cleared something | Clear the conditioning cache built from it |
+
+R-5 is not optional and not separable. Dropping the latents while leaving cached
+conditioning that still carries the image would be **worse than doing nothing**:
+the cache hit skips the re-encode, so the image stays in the conditioning with
+nothing left to explain it. The same coupling runs the other way in R-2 —
+ImageStitch returns early when its cache key still matches, so clearing its
+references without resetting that key would make the *next* stitch-enabled
+generation run with no references at all.
+
+Three things follow from the design, and are worth knowing:
+
+- **A generation that declares its own references is never touched.** Every rule
+  is one-directional. Wiping a reference you did ask for is a far worse failure
+  than leaving a stale one, so where the declaration cannot be read — a Forge
+  build that lays out script arguments differently, an API call that passes them
+  as a dict — the answer is "leave everything alone", not a guess.
+- **A clean generation costs nothing.** No holder set, no cache reset, no prompt
+  re-encode. The re-encode only happens on a generation that was actually
+  carrying stale state, which is exactly the one that was going to come out
+  wrong anyway.
+- **It does not depend on running before ImageStitch.** `sorting_priority`
+  orders the settings-accordion layout, not the callback dispatch order — that
+  comes from script load order and `metadata.ini`. What the pass declares is
+  read from `p.script_args`, the values you set in the UI, so the answer is the
+  same whether ImageStitch has encoded them yet or not.
+
+### If you would rather fix it in Forge
+
+This extension works around the defect from outside; it is not the right place
+for the fix. Upstream, three changes would remove the class of bug:
+
+1. Wrap ImageStitch's encode loop in `try`/`finally` so `is_referencing` cannot
+   stick. One line, no behaviour change, and it removes the session-long
+   failure mode entirely.
+2. Consume `ini_latent` where it is set rather than where it is read, so a
+   conditioning cache hit cannot strand it.
+3. Include `cached_hr_c` / `cached_hr_uc` in `clear_prompt_cache()`. It resets
+   `cached_c` and `cached_uc` only, so Hires Fix can still reuse conditioning
+   built with a reference image in it.
+
+---
+
 ## Defense in depth: turn off NVIDIA's sysmem fallback
 
 The guard covers the diffusion forward. For everything it cannot see, configure
@@ -561,6 +698,15 @@ Coverage maps 1:1 onto the specification's acceptance tests:
 | AT-29 | Depth, node-budget and time-budget limits each terminate the walk and set `truncated` |
 | AT-30 | The path table on POSIX and Windows paths, including `extensions-builtin`, `site-packages`, and a Forge root containing the word "extensions" |
 | AT-31 | Redaction removes home and Forge root; no prompt, seed, image or model filename appears; an unusable `logs/` degrades to console with one warning |
+| AT-32 | The reported img2img → txt2img carry-over, end to end; a clean session reports nothing to clear |
+| AT-33 | A reference the pass declares is never touched — active ImageStitch, an img2img input image, a txt2img first-pass image — and the answer does not change with ImageStitch's dispatch order |
+| AT-34 | Clearing `ref_latents` always resets ImageStitch's encode cache, so the next stitch-enabled generation re-encodes instead of running with none |
+| AT-35 | Encoded latents and the conditioning cache are dropped together, including the two `_hr_` caches Forge's own `clear_prompt_cache()` misses and the live pass's instance aliases |
+| AT-36 | An unreadable declaration — no script runner, truncated args, a dict `script_args` — changes nothing that depends on it |
+| AT-37 | A stuck `is_referencing` flag is reset, reported, and explained in the console line |
+| AT-38 | The manual action clears every holder, releases the cache strictly after the collect, and does not unload models |
+| AT-39 | Neither entry point raises — exploding holders, a failing release, a missing backend module — and no message contains the phrase `is_oom()` matches on |
+| AT-40 | The `ReferenceReport` holds no strong reference to the latents it dropped and contains only primitives |
 
 AT-2, AT-3 and AT-13 are also worth reproducing on real hardware: set the hard
 floor above your card's actual free VRAM (e.g. 24000 MB) and start any
@@ -594,6 +740,23 @@ not.
 - Attribution is by source path. Code that holds a model from a C extension, a
   compiled callback or a thread with no Python frame can leave the analysis with
   nothing to name; the report says `inconclusive` rather than guessing.
+- Unloading reference images clears the state Forge Neo carries between
+  generations. It does not change *how* an edit model uses a reference you did
+  declare, and it cannot help with an image that is genuinely still on screen.
+- Like the other two buttons, **Unload reference images** acts the moment you
+  press it. Pressing it *during* an edit-model generation drops the references
+  out of the remaining sampling steps — it will not crash anything, but the
+  image you get back will not be the one you asked for. Use it between
+  generations, or use the setting, which only ever runs at a generation
+  boundary.
+- The automatic unload reads what a generation declares from ImageStitch's
+  arguments. An extension that supplies reference images by some other route is
+  invisible to it, and will be treated as declaring nothing — turn the setting
+  off if you use one.
+- Turning the automatic unload on while a conditioning cache built with a
+  reference image is already warm leaves that one entry in place; the next
+  generation to clear a holder also clears it. Press the button once after
+  enabling the setting to skip the window entirely.
 - The guard does not fix the underlying VRAM leak or unexpected retained
   allocation that put you in this state — that belongs in Forge Neo itself.
 - It will not retry for you: no automatic resolution reduction, batch-size

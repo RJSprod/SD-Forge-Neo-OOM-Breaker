@@ -31,6 +31,10 @@ OPT_GC_PASSES = "vram_guard_gc_passes"
 OPT_RESIDUAL_MB = "vram_guard_residual_threshold_mb"
 OPT_FLUSH_LOG_LEVEL = "vram_guard_flush_log_level"
 
+# Reference-image state (README section "Unloading reference images"). Read once
+# per generation from scripts.process(), never per step.
+OPT_AUTO_CLEAR_REFS = "vram_guard_auto_clear_references"
+
 OPT_FORENSICS = "vram_guard_forensics_enabled"
 OPT_FORENSICS_AUTO = "vram_guard_forensics_auto"
 OPT_FORENSICS_DEPTH = "vram_guard_forensics_depth"
@@ -57,6 +61,7 @@ DEFAULTS: dict[str, Any] = {
     OPT_GC_PASSES: 3,
     OPT_RESIDUAL_MB: 512,
     OPT_FLUSH_LOG_LEVEL: LOG_LEVEL_SUMMARY,
+    OPT_AUTO_CLEAR_REFS: False,
     OPT_FORENSICS: True,
     OPT_FORENSICS_AUTO: False,
     OPT_FORENSICS_DEPTH: 4,
@@ -184,6 +189,17 @@ def read_settings() -> GuardSettings:
         strict_mode=bool(_opt(OPT_STRICT)),
         debug_logging=bool(_opt(OPT_DEBUG)),
     )
+
+
+def auto_clear_references_enabled() -> bool:
+    """Whether to drop stale reference state at the start of each generation.
+
+    A single bool rather than a settings dataclass: it is read once per
+    generation from ``scripts.process()``, and there is nothing to snapshot it
+    alongside. Default off - clearing reference state changes what a generation
+    is conditioned on, which is not something this extension does uninvited.
+    """
+    return bool(_opt(OPT_AUTO_CLEAR_REFS))
 
 
 def _int_opt(key: str, low: int, high: int) -> int:
@@ -374,6 +390,22 @@ def register_settings() -> None:
             section=SECTION,
             category_id=CATEGORY_ID,
         ).info("silent logs only a residual over threshold; verbose logs every stage"),
+    )
+
+    # ---- Reference images ----
+    add(
+        OPT_AUTO_CLEAR_REFS,
+        shared.OptionInfo(
+            DEFAULTS[OPT_AUTO_CLEAR_REFS],
+            "Automatically unload reference images a generation did not ask for",
+            section=SECTION,
+            category_id=CATEGORY_ID,
+        ).info(
+            "for edit models (Krea2 Edit, Qwen-Image-Edit, Flux Kontext, Flux.2 Klein, Anima Edit): "
+            "drops reference state carried over from an earlier generation - an img2img input image "
+            "leaking into txt2img, or ImageStitch references left behind after you disabled it. "
+            "A generation that declares its own reference images is never touched"
+        ),
     )
 
     # ---- Leak attribution logging (spec 18.13) ----
