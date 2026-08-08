@@ -16,7 +16,7 @@ from typing import Any, Callable, Optional
 
 from . import EXTENSION_NAME, logger
 from .guard import ADVICE, VRAMGuardAbort
-from .settings import read_flush_settings, read_settings
+from .settings import auto_clear_references_enabled, read_flush_settings, read_settings
 from .state import clear_state, get_state, reset_state
 
 PATCH_MARKER = "_forge_neo_vram_guard_task_patch"
@@ -272,3 +272,8 @@ def log_startup_settings() -> None:
         logger.info(f"{EXTENSION_NAME}: {read_flush_settings().summary()}")
     except Exception:
         logger.exception(f"{EXTENSION_NAME}: could not read the flush settings")
+
+    try:
+        logger.info(f"{EXTENSION_NAME}: auto_clear_references={auto_clear_references_enabled()}")
+    except Exception:
+        logger.exception(f"{EXTENSION_NAME}: could not read the reference settings")

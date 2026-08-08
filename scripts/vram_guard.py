@@ -17,7 +17,7 @@ if _EXTENSION_DIR not in sys.path:
 from modules import script_callbacks, scripts  # noqa: E402
 
 from vram_guard import EXTENSION_NAME, logger  # noqa: E402
-from vram_guard import compatibility, guard, settings, task_integration  # noqa: E402
+from vram_guard import compatibility, guard, references, settings, task_integration  # noqa: E402
 
 # Importing forensics wires the flush's forensics and capture hooks. The flush
 # itself imports neither forensics nor guard: it ships and is useful alone
@@ -68,6 +68,27 @@ class VRAMGuardScript(scripts.Script):
     def ui(self, *args, **kwargs):
         return []
 
+    def process(self, p, *args, **kwargs):
+        """Drop reference state this generation did not ask for.
+
+        Forge calls this before ``p.init()`` and before conditioning is built,
+        so whatever is loaded by then belongs to an earlier generation. What
+        this generation declares is read from ``p.script_args``, which makes the
+        check independent of where this script lands in the callback order.
+
+        Deliberately not gated on ``GUARD_ACTIVE``: the guard needs its whole
+        symbol sweep to pass before it may patch a sampling path, but clearing
+        reference state needs none of those symbols and degrades to a no-op on
+        a build that does not have them.
+        """
+        try:
+            if not settings.auto_clear_references_enabled():
+                return
+
+            references.clear_stale_references(p)
+        except Exception:
+            logger.exception(f"{EXTENSION_NAME}: failed to check for stale reference images")
+
     def process_before_every_sampling(self, p, *args, **kwargs):
         if not GUARD_ACTIVE:
             return
@@ -95,6 +116,12 @@ class VRAMGuardScript(scripts.Script):
 def deep_flush_now() -> str:
     """Manual deep flush (spec F-15). Also usable from the console."""
     report = flush.deep_flush(flush.REASON_MANUAL)
+    return report.to_status_line()
+
+
+def unload_references_now() -> str:
+    """Manual reference-image unload. Also usable from the console."""
+    report = references.unload_all_references(references.REASON_MANUAL)
     return report.to_status_line()
 
 
@@ -137,13 +164,26 @@ def on_ui_tabs():
         gr.Markdown(
             "## VRAM Guard\n"
             "Reclaim VRAM and, when it does not come back, find out what is holding it.\n\n"
-            "Both actions are safe to run between generations and never touch a running one. "
+            "Run these **between** generations: each one acts on Forge's state the moment you "
+            "press it, so pressing one mid-generation will affect the generation in flight. "
             "Settings for these live in **Settings > System > VRAM Guard**."
         )
 
         with gr.Row():
             flush_button = gr.Button("Deep flush VRAM now", variant="primary")
             diagnose_button = gr.Button("Diagnose VRAM leak now")
+            unload_refs_button = gr.Button("Unload reference images")
+
+        gr.Markdown(
+            "**Unload reference images** clears the reference state edit models "
+            "(Krea2 Edit, Qwen-Image-Edit, Flux Kontext, Flux.2 Klein, Anima Edit, Wan I2V) "
+            "carry between generations: the img2img input image, ImageStitch's references, "
+            "the encoded latents the diffusion model actually reads, and the cached "
+            "conditioning built from them. Use it when a generation is influenced by an image "
+            "you are no longer showing it. Models stay loaded, so the next generation does not "
+            "reload the checkpoint. To have this happen by itself, turn on *Automatically "
+            "unload reference images a generation did not ask for* in the settings."
+        )
 
         result = gr.Textbox(
             label="Result",
@@ -160,6 +200,7 @@ def on_ui_tabs():
 
         flush_button.click(fn=deep_flush_now, inputs=[], outputs=[result])
         diagnose_button.click(fn=diagnose_now, inputs=[], outputs=[result])
+        unload_refs_button.click(fn=unload_references_now, inputs=[], outputs=[result])
 
     return [(ui, "VRAM Guard", "vram_guard")]
 

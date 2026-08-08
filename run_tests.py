@@ -20,13 +20,18 @@ sys.path.insert(0, ROOT)
 #: Import order matters only in that ``tests.fakes.install()`` must run before
 #: anything from ``vram_guard`` is imported; every module below does that at
 #: import time and ``install()`` is idempotent.
-TEST_MODULES = ("test_guard", "test_flush", "test_forensics")
+TEST_MODULES = ("test_guard", "test_flush", "test_forensics", "test_references")
 
 
 def _load_modules():
-    from tests import test_flush, test_forensics, test_guard
+    from tests import test_flush, test_forensics, test_guard, test_references
 
-    return {"test_guard": test_guard, "test_flush": test_flush, "test_forensics": test_forensics}
+    return {
+        "test_guard": test_guard,
+        "test_flush": test_flush,
+        "test_forensics": test_forensics,
+        "test_references": test_references,
+    }
 
 
 def main() -> int:
